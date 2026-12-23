@@ -90,9 +90,41 @@ pub fn main<U: FnOnce() + Send + 'static>(
             return ExitCode::FAILURE;
         }
     };
+    let held = match held_output(&request, &mut ui) {
+        Ok(held) => held,
+        Err(err) => {
+            eprintln!("disk: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let runner = Runner::new(&ui, undo(&request));
     let built = build(&request, &runner, &mut ui);
-    runner.exit_code(built, "disk")
+    let code = runner.exit_code(built, "disk");
+    drop(held);
+    code
+}
+
+/// The cleanup of a cancelled run can outlive buildc's wait for it.
+/// A later run on the same target waits for that cleanup because both use the target's output folder.
+fn held_output(request: &Request, ui: &mut Ui) -> Result<std::fs::File, Error> {
+    let dir = request.out_dir();
+    let failed =
+        |err: std::io::Error| Error::Failed(format!("could not lock {}: {err}", dir.display()));
+    std::fs::create_dir_all(&dir).map_err(failed)?;
+    let held = std::fs::File::open(&dir).map_err(failed)?;
+    match held.try_lock() {
+        Ok(()) => return Ok(held),
+        Err(std::fs::TryLockError::WouldBlock) => {}
+        Err(std::fs::TryLockError::Error(err)) => return Err(failed(err)),
+    }
+    ui.note(&format!(
+        "waiting for an earlier disk build of `{}` to finish",
+        request.target
+    ))?;
+    // A cancel during the wait ends the program at once because the run has changed nothing yet.
+    ui.on_cancel(|| {});
+    held.lock().map_err(failed)?;
+    Ok(held)
 }
 
 fn given_size(size: &str) -> Result<u64, String> {
